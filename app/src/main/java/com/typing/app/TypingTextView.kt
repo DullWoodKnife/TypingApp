@@ -712,12 +712,31 @@ class TypingTextView @JvmOverloads constructor(
                 .coerceIn(0, maxOf(0, totalRows - 1))
         }
 
+        // === 输入行光标位置预计算 ===
+        // 光标行由目标字符决定；光标 x 在下面绘制输入行时用“同一套笔位规则”算出，
+        // 保证光标永远紧贴最后一个已输入字形（错字变宽时也能跟着走）。
+        val typedVisible = inputVisible.length
+        val caretPos = if (caretVisibleIndex < 0) typedVisible
+                        else minOf(caretVisibleIndex, typedVisible)
+        val caretShown = cursorVisible && originalText.isNotEmpty() && visibleIndices.isNotEmpty()
+        val caretAtEnd = caretShown && caretPos >= visibleIndices.size
+        val caretTargetIdx = if (!caretShown) -1
+                             else if (caretAtEnd) visibleIndices[visibleIndices.size - 1]
+                             else visibleIndices[caretPos]
+        var caretX = 0f
+        var caretCaptured = false
+
         for (row in firstVisibleRow..lastVisibleRow) {
             val rowStart = if (row < rowStarts.size) rowStarts[row] else n
             val rowEnd = if (row + 1 < rowStarts.size) rowStarts[row + 1] else n
             if (rowStart >= rowEnd) continue
 
             val rowTop = topPadding + row * rowHeight
+            // 本行输入行光标 x；NaN 表示光标不在本行。
+            // 先给一个“槽位对齐”的默认值（尚未输入任何字符时就是这个位置），
+            // 下面绘制输入行时若光标落在本行，会用实际笔位覆盖它。
+            var rowCaretX = if (caretTargetIdx in rowStart until rowEnd) charXs[caretTargetIdx]
+                            else Float.NaN
 
             // Row layout using percentages of rowHeight:
             // 0%    - 25%:  Original text area
@@ -771,25 +790,51 @@ class TypingTextView @JvmOverloads constructor(
             //  A. 绝不做横向压缩：一律用字体自身的真实字宽绘制。早先版本用 textPaint.textScaleX
             //     把较宽的字形压进槽位（最多压到 60%），打错字母时该字会被挤成窄条，
             //     笔画粗细与同行其它字符明显不同，看起来“显示的不是正常字体”。
-            //  B. 绝不做笔位累加：每个已输入字符直接画在第 r 个目标字符的槽位 charXs[k] 上。
-            //     曾经改成“笔位只前进不回退”（penX = maxOf(penX, charXs[k])）以避免压缩，
-            //     但一旦某处字宽与槽位不相等（打错字母、空格宽度不同、多打/漏打空格），
-            //     误差就会向后累积，导致整行输入相对目标文本逐步右移，看起来“输入与原文不对齐”；
-            //     而且空格不显示，偏移来源完全看不出来。
-            //     因此这里按“下标对齐”语义绘制：输入第 k 个可见字符必然落在目标第 k 个字符下方，
-            //     与 getCharColor 的逐字符着色判定也保持一致，任何一处错字都不会影响其它列。
+            //  B. 对齐不能全行累加：错误不得沿着整行向后传递（否则输入会相对原文逐步右移）。
+            //     因此只允许在“一个词之内”累积笔位，每个词首字符必须回到 charXs[k]，
+            //     见下面 1) 2) 3) 三条。
             val inputBaseline = rowTop + rowHeight * 0.55f
             if (inputVisible.isNotEmpty()) {
                 textPaint.color = colorInputText
+                // 笔位规则（三条硬约束）：
+                //  1) 不压缩：字形永远用自身真实宽度绘制（不用 textScaleX 挤压）。
+                //  2) 对齐以“词”为单位：每个词的首字符一定落在目标槽位 charXs[k] 上，
+                //     因此错字最多影响它所在的那个词，绝不会像全行累加笔位那样越错越右移。
+                //  3) 词内不压叠：若上一个字形比它的槽位更宽（打错字母时经常如此），
+                //     后面的字只做“刚好够用”的右移（penX = max(penX, charXs[k])），
+                //     保证任何两个字形都不会互相叠印。旧实现把每个字直接钉在 charXs[k]，
+                //     宽字形会盖到右邻字上，看起来就是“两个字母糊成一团”。
+                var penX = 0f
+                var penRight = 0f
                 for (k in rowStart until rowEnd) {
                     val r = if (k < visibleRank.size) visibleRank[k] else -1
                     if (r < 0) continue
-                    if (r >= inputVisible.length) break
+                    if (r >= inputVisible.length) {
+                        // 该槽位尚未输入：光标就停在这里（但要让开左边已经画出的字形）
+                        if (k == caretTargetIdx) rowCaretX = maxOf(charXs[k], penRight)
+                        break
+                    }
                     val ch = inputVisible[r]
-                    // 空格类字符不绘制字形（也不需要推进任何笔位：位置完全由槽位决定）
-                    if (isBlankInputChar(ch)) continue
-                    canvas.drawText(ch.toString(), charXs[k], inputBaseline, textPaint)
+                    val wordStart = k == rowStart || (k > 0 && originalText[k - 1].isWhitespace())
+                    penX = if (wordStart) maxOf(charXs[k], penRight) else maxOf(penX, charXs[k])
+                    if (k == caretTargetIdx && !caretAtEnd) rowCaretX = penX
+                    // 空格类字符不绘制字形，但要占掉自己的宽度，后面的字不会骑到它上面
+                    if (isBlankInputChar(ch)) {
+                        penX += charW(' ')
+                        penRight = penX
+                        continue
+                    }
+                    canvas.drawText(ch.toString(), penX, inputBaseline, textPaint)
+                    penX += charW(ch)
+                    penRight = penX
                 }
+                if (caretAtEnd && caretTargetIdx in rowStart until rowEnd) {
+                    rowCaretX = if (penRight > 0f) penRight else charXs[caretTargetIdx]
+                }
+            }
+            if (!rowCaretX.isNaN()) {
+                caretX = rowCaretX
+                caretCaptured = true
             }
 
             // === Separator line (right below input text descent) ===
@@ -808,25 +853,16 @@ class TypingTextView @JvmOverloads constructor(
         }
 
         // === Blue cursor on user input line ===
-        if (cursorVisible && originalText.isNotEmpty() && visibleIndices.isNotEmpty()) {
-            val typedVisible = inputVisible.length
-            // 光标位置取“已输入可见字符下标”：-1 表示跟随末尾（默认），
-            // 非 -1 时由宿主按隐藏输入框的 caret 同步，从而支持按左/右方向键移动光标。
-            val caretPos = if (caretVisibleIndex < 0) typedVisible
-                            else minOf(caretVisibleIndex, typedVisible)
-            // 输入行按“下标对齐”绘制（第 k 个已输入字符画在 charXs[k]），
-            // 光标也取同一槽位，二者始终同列，不会因错字而错开。
-            val (row, cursorX) = if (caretPos < visibleIndices.size) {
-                val oi = visibleIndices[caretPos]
-                charRows[oi] to charXs[oi]
-            } else {
-                // 已输入到可见字符末尾：光标停在最后一个可见字符槽位的右侧
-                val idx = if (visibleIndices.isNotEmpty()) visibleIndices[visibleIndices.size - 1]
-                          else originalText.length - 1
-                val w = if (isEnglishContent) charW(originalText[idx]) else charWidth
-                charRows[idx] to (charXs[idx] + w)
-            }
-
+        if (caretShown) {
+            // 光标列取自上面输入行的同一次笔位计算（caretX / caretCaptured）：
+            // 错字比槽位宽时，光标跟着被推后的字形走，不会停在字形中间或压在字上。
+            val row = charRows[caretTargetIdx]
+            val cursorX = if (caretCaptured) caretX
+                          else {
+                              val w = if (isEnglishContent) charW(originalText[caretTargetIdx])
+                                      else charWidth
+                              charXs[caretTargetIdx] + w
+                          }
             val rowTop = topPadding + row * rowHeight
             val inputBaseline = rowTop + rowHeight * 0.55f
             val cursorTop = inputBaseline + fm.ascent - 4f
