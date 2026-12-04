@@ -767,36 +767,28 @@ class TypingTextView @JvmOverloads constructor(
             }
 
             // === User input at 55% of row ===
-            // 绘制规则：输入行一律用“字体自身的真实字宽”绘制，绝不做横向压缩。
-            // 历史问题：早先版本把每个已输入字符硬画在目标字符槽位 charXs[k] 上，遇到字形比槽位宽时
-            // 用 textPaint.textScaleX 把字形横向压进槽位（最多压到 60%）。只要打错字母
-            // （例如把 a 打成 b、把空格打成 e），该字母就会被挤压成窄条，笔画粗细与同一行其它字符
-            // 明显不同，看起来“显示的不是正常字体”。
-            // 现在改为“单调笔位”模型：
-            //  1) 笔位 penX 只前进不回退，绘制位置取 maxOf(penX, charXs[k])；
-            //  2) 字符全部输入正确时，字宽与排版时累计的字宽完全一致，penX 自然等于 charXs[k]，
-            //     仍与上一行目标文本逐列严格对齐；
-            //  3) 打错字符时按真实字宽向右多占一点位置，后续字符顺次右移，既不被压缩也不与前字重叠；
-            //  4) 换行时 penX 重新以 charXs[rowStart] 起笔，偏移不会跨行累积。
+            // 绘制规则（两条硬约束，必须同时满足）：
+            //  A. 绝不做横向压缩：一律用字体自身的真实字宽绘制。早先版本用 textPaint.textScaleX
+            //     把较宽的字形压进槽位（最多压到 60%），打错字母时该字会被挤成窄条，
+            //     笔画粗细与同行其它字符明显不同，看起来“显示的不是正常字体”。
+            //  B. 绝不做笔位累加：每个已输入字符直接画在第 r 个目标字符的槽位 charXs[k] 上。
+            //     曾经改成“笔位只前进不回退”（penX = maxOf(penX, charXs[k])）以避免压缩，
+            //     但一旦某处字宽与槽位不相等（打错字母、空格宽度不同、多打/漏打空格），
+            //     误差就会向后累积，导致整行输入相对目标文本逐步右移，看起来“输入与原文不对齐”；
+            //     而且空格不显示，偏移来源完全看不出来。
+            //     因此这里按“下标对齐”语义绘制：输入第 k 个可见字符必然落在目标第 k 个字符下方，
+            //     与 getCharColor 的逐字符着色判定也保持一致，任何一处错字都不会影响其它列。
             val inputBaseline = rowTop + rowHeight * 0.55f
             if (inputVisible.isNotEmpty()) {
                 textPaint.color = colorInputText
-                var penX = charXs[rowStart]
                 for (k in rowStart until rowEnd) {
                     val r = if (k < visibleRank.size) visibleRank[k] else -1
                     if (r < 0) continue
                     if (r >= inputVisible.length) break
                     val ch = inputVisible[r]
-                    if (isBlankInputChar(ch)) {
-                        // 空格不绘制，但必须推进笔位，否则后续字符会挤在一起
-                        penX += charW(ch)
-                        continue
-                    }
-                    // 只前进、不回退：正常情况 penX 恰好等于 charXs[k]（逐列对齐），
-                    // 打错时保持真实字宽顺延，避免压缩字形或与前一字符重叠。
-                    penX = maxOf(penX, charXs[k])
-                    canvas.drawText(ch.toString(), penX, inputBaseline, textPaint)
-                    penX += charW(ch)
+                    // 空格类字符不绘制字形（也不需要推进任何笔位：位置完全由槽位决定）
+                    if (isBlankInputChar(ch)) continue
+                    canvas.drawText(ch.toString(), charXs[k], inputBaseline, textPaint)
                 }
             }
 
@@ -822,18 +814,18 @@ class TypingTextView @JvmOverloads constructor(
             // 非 -1 时由宿主按隐藏输入框的 caret 同步，从而支持按左/右方向键移动光标。
             val caretPos = if (caretVisibleIndex < 0) typedVisible
                             else minOf(caretVisibleIndex, typedVisible)
-            // 光标必须与输入行使用同一套笔位（打错字符不再压缩，宽度会略大于目标槽位），
-            // 否则打错时输入字形已向右偏移，光标却仍停在目标槽位上，二者会错开。
-            val row = if (caretPos < visibleIndices.size) {
-                charRows[visibleIndices[caretPos]]
+            // 输入行按“下标对齐”绘制（第 k 个已输入字符画在 charXs[k]），
+            // 光标也取同一槽位，二者始终同列，不会因错字而错开。
+            val (row, cursorX) = if (caretPos < visibleIndices.size) {
+                val oi = visibleIndices[caretPos]
+                charRows[oi] to charXs[oi]
             } else {
+                // 已输入到可见字符末尾：光标停在最后一个可见字符槽位的右侧
                 val idx = if (visibleIndices.isNotEmpty()) visibleIndices[visibleIndices.size - 1]
                           else originalText.length - 1
-                charRows[idx]
+                val w = if (isEnglishContent) charW(originalText[idx]) else charWidth
+                charRows[idx] to (charXs[idx] + w)
             }
-            val cRowStart = if (row < rowStarts.size) rowStarts[row] else 0
-            val cRowEnd = if (row + 1 < rowStarts.size) rowStarts[row + 1] else n
-            val cursorX = inputPenX(cRowStart, cRowEnd, caretPos)
 
             val rowTop = topPadding + row * rowHeight
             val inputBaseline = rowTop + rowHeight * 0.55f
@@ -860,30 +852,6 @@ class TypingTextView @JvmOverloads constructor(
     // 输入行不绘制字形、只推进笔位的字符（各类空格）。
     private fun isBlankInputChar(c: Char): Boolean =
         c == ' ' || c == '\u00A0' || c == '\u3000' || c == '\u2009' || c.isWhitespace()
-
-    // 计算输入行上第 caretPos 个“已输入可见字符”之前的真实笔位，
-    // 供光标使用。绘制循环（onDraw 输入行）与本方法必须保持完全一致的推进规则，
-    // 否则打错字母时输入字形已向右偏移、光标却还停在目标槽位上，二者会错开。
-    private fun inputPenX(rowStart: Int, rowEnd: Int, caretPos: Int): Float {
-        if (rowStart >= charXs.size) return 0f
-        var penX = charXs[rowStart]
-        for (k in rowStart until rowEnd) {
-            val r = if (k < visibleRank.size) visibleRank[k] else -1
-            if (r < 0) continue
-            if (r >= inputVisible.length) break
-            // 该字符还没输入到：光标就停在这里
-            if (r >= caretPos) return penX
-            val ch = inputVisible[r]
-            if (isBlankInputChar(ch)) {
-                penX += charW(ch)
-                continue
-            }
-            // 与 onDraw 输入行保持完全一致的推进规则
-            penX = maxOf(penX, charXs[k])
-            penX += charW(ch)
-        }
-        return penX
-    }
 
     private fun getCharColor(index: Int): Int {
         if (index >= originalText.length) return colorPending
