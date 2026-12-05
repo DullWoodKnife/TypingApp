@@ -84,10 +84,19 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var timerRunnable: Runnable? = null
     private var cursorVisible = true
+    // 计时器颜色常量：定时器每 200ms 触发一次，原先每次都 Color.parseColor(String)，
+    // 属于纯重复解析开销，这里提取为字段只解析一次。
+    private val colorStatTimeWarn = Color.parseColor("#E65C53")
+    private val colorStatTimeNormal = Color.parseColor("#CC000000")
     private val cursorRunnable = object : Runnable {
         override fun run() {
             cursorVisible = !cursorVisible
-            updateTextDisplay(keepScroll = true)
+            // 光标闪烁只影响光标本身：直接通知视图重绘，不再走 updateTextDisplay
+            // 整条刷新链（重算提示/字数/统计/自动滚动）。否则每 500ms 一次的全量刷新
+            // 会与逐键输入抢占主线程，外接键盘连续输入时表现为明显上屏卡顿。
+            if (::typingTextView.isInitialized) {
+                typingTextView.setCursorVisibleOnly(cursorVisible)
+            }
             handler.postDelayed(this, 500)
         }
     }
@@ -1202,6 +1211,15 @@ class MainActivity : AppCompatActivity() {
             if (!wordLookupActive) dictHint.text = ""
             return
         }
+        // 英文练习没有五笔/成语提示：直接返回，省掉每键一次的五笔表查询
+        // （getWubiDetail/getWubiCode 对英文字母必然查不到，纯属无效开销）。
+        val englishMode = ::typingTextView.isInitialized && typingTextView.isEnglishContent
+        if (englishMode) {
+            if (wubiHint.text.isNotEmpty()) wubiHint.text = ""
+            if (::wubiDetail.isInitialized && wubiDetail.text.isNotEmpty()) wubiDetail.text = ""
+            if (!wordLookupActive && dictHint.text.isNotEmpty()) dictHint.text = ""
+            return
+        }
         updateWubiHint(text)
         // 长按查词期间：保留 dictHint 中正在展示的字词释义，
         // 否则光标闪烁 / 输入刷新会反复执行到这里，把释义重置为空，表现为“闪一下就不见了”。
@@ -2265,27 +2283,30 @@ class MainActivity : AppCompatActivity() {
         val totalLen = idxChars.size
         val typedLen = userVisibleLength()
         val prog = if (totalLen > 0) Math.min(100, Math.round(typedLen.toFloat() / totalLen * 100)) else 0
-        statProgress.text = "$prog%"
+        // 四项统计每次按键都会被刷：先比对字符串再决定是否 setText，
+        // TextView.setText 会触发请求布局/重绘，值没变时纯属浪费（定时器 200ms 一次尤其明显）。
+        setTextIfChanged(statProgress, "$prog%")
 
         val acc = if (stats[0] + stats[1] > 0) Math.round(stats[0].toFloat() / (stats[0] + stats[1]) * 100) else 0
-        statAcc.text = "$acc%"
+        setTextIfChanged(statAcc, "$acc%")
 
         val secs = if (elapsed > 0) elapsed else 1
         val speed = Math.round(stats[0].toFloat() / secs * 60)
-        statSpeed.text = "$speed"
+        setTextIfChanged(statSpeed, "$speed")
 
         if (practiceMode == "timed") {
             val remain = 60 - elapsed
             val min = remain / 60
             val sec = remain % 60
             val timeStr = String.format("%02d:%02d", min, sec)
-            statTime.text = timeStr
-            if (remain <= 10) {
-                statTime.setTextColor(Color.parseColor("#E65C53"))
-            } else {
-                statTime.setTextColor(Color.parseColor("#CC000000"))
-            }
+            setTextIfChanged(statTime, timeStr)
+            statTime.setTextColor(if (remain <= 10) colorStatTimeWarn else colorStatTimeNormal)
         }
+    }
+
+    // 仅在文本确实变化时写入，避免无谓的 measure/layout/draw。
+    private fun setTextIfChanged(tv: TextView, value: String) {
+        if (tv.text.toString() != value) tv.text = value
     }
 
     // ===== Timer =====
@@ -2308,9 +2329,9 @@ class MainActivity : AppCompatActivity() {
                     val sec = remain % 60
                     statTime.text = String.format("%02d:%02d", min, sec)
                     if (remain <= 10) {
-                        statTime.setTextColor(Color.parseColor("#E65C53"))
+                        statTime.setTextColor(colorStatTimeWarn)
                     } else {
-                        statTime.setTextColor(Color.parseColor("#CC000000"))
+                        statTime.setTextColor(colorStatTimeNormal)
                     }
                 } else {
                     val min = elapsed / 60
@@ -2318,9 +2339,11 @@ class MainActivity : AppCompatActivity() {
                     statTime.text = String.format("%02d:%02d", min, sec)
                 }
 
-                val content = getContent(currentContentId)
-                if (content != null) {
-                    updateStats(content.getString("content"))
+                // 走 currentContentText() 缓存，不再每 200ms 反序列化/扫描一次 JSON 内容：
+                // 定时器只为推进时间与速度显示，正文不变就没有必要重复取内容。
+                val text = currentContentText()
+                if (text != null) {
+                    updateStats(text)
                 }
 
                 handler.postDelayed(this, 200)

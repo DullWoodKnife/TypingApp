@@ -52,6 +52,14 @@ class TypingTextView @JvmOverloads constructor(
         strokeWidth = 2f
     }
 
+    // 空格位打错的红色标记：空格字形本身不可见，若仍按普通字符着色，
+    // 红色会被画在“看不见的空白”上，用户完全收不到错误反馈。
+    // 因此在该槽位画一个可见的红色短横条，表示“这里本应是空格”。
+    private val spaceErrorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colorWrong
+        style = Paint.Style.FILL
+    }
+
     var originalText: String = ""
     var userInput: String = ""
     var cursorVisible: Boolean = true
@@ -186,6 +194,16 @@ class TypingTextView @JvmOverloads constructor(
         val v = if (index < 0) -1 else index
         if (caretVisibleIndex != v) {
             caretVisibleIndex = v
+            invalidate()
+        }
+    }
+
+    // 只切换光标闪烁状态并重绘，不触碰文本/布局。
+    // 光标每 500ms 闪一次，若每次都走宿主的完整刷新链（重算提示、字数、统计），
+    // 会在持续输入时与按键处理抢主线程，表现为“上屏卡顿”。这里只做一次 invalidate。
+    fun setCursorVisibleOnly(show: Boolean) {
+        if (cursorVisible != show) {
+            cursorVisible = show
             invalidate()
         }
     }
@@ -781,8 +799,21 @@ class TypingTextView @JvmOverloads constructor(
             }
 
             for (i in rowStart until rowEnd) {
-                textPaint.color = getCharColor(i)
-                canvas.drawText(originalText[i].toString(), charXs[i], originalBaseline, textPaint)
+                val c = originalText[i]
+                val color = getCharColor(i)
+                // 目标字符是空格（含全角/薄空格）时，空格字形本身不可见：
+                // 如果这里只上色，红色会被画在看不见的空白上，用户完全收不到“打错了”的反馈。
+                // 改为在该槽位画一条红色短横标记，明确提示“这里本应输入空格”。
+                if (color == colorWrong && c.isWhitespace()) {
+                    val slotW = if (isEnglishContent) charW(c) else charWidth * 0.3f
+                    val markW = maxOf(slotW, charW(' ') * 0.8f)
+                    val markH = maxOf(3f, (fm.descent - fm.ascent) * 0.12f)
+                    val markTop = originalBaseline + fm.descent - markH
+                    canvas.drawRect(charXs[i], markTop, charXs[i] + markW, markTop + markH, spaceErrorPaint)
+                    continue
+                }
+                textPaint.color = color
+                canvas.drawText(c.toString(), charXs[i], originalBaseline, textPaint)
             }
 
             // === User input at 55% of row ===
@@ -815,6 +846,10 @@ class TypingTextView @JvmOverloads constructor(
                         break
                     }
                     val ch = inputVisible[r]
+                    // 逐字对错着色：打错的字（包括“本该是空格却打了字母”）用错误色绘制，
+                    // 用户能立刻在输入行看到红色反馈；正确字符仍用深灰，保持可读性。
+                    textPaint.color =
+                        if (charsMatch(ch, originalText[k])) colorInputText else colorWrong
                     val wordStart = k == rowStart || (k > 0 && originalText[k - 1].isWhitespace())
                     penX = if (wordStart) maxOf(charXs[k], penRight) else maxOf(penX, charXs[k])
                     if (k == caretTargetIdx && !caretAtEnd) rowCaretX = penX
