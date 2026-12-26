@@ -135,9 +135,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statAccLabel: TextView
     // 软键盘（IME）当前是否可见：横屏下据此进一步压缩顶部区域
     private var imeVisible = false
+    // 词典表可能由 IO 预加载线程写入、主线程读取，@Volatile 保证可见性
+    @Volatile
     private var wubiTable: HashMap<String, String>? = null
+    @Volatile
     private var hanziDict: HashMap<String, HanziEntry>? = null
+    @Volatile
     private var enZhDict: HashMap<String, String>? = null
+
+    // getContent(id) 的 id -> 内容对象索引：避免每次调用都线性扫描 contents / 自定义文章数组。
+    // 所有内容变更路径都会走 saveData()，在那里统一清空即可保证不读到旧数据。
+    private val contentIndex = HashMap<String, JSONObject>()
     private lateinit var typingScrollView: ScrollView
     private lateinit var typingTextView: TypingTextView
     private lateinit var hiddenInput: EditText
@@ -267,6 +275,7 @@ class MainActivity : AppCompatActivity() {
     private val wubiXiehouyuLevels: MutableList<String> = mutableListOf()
     private val wubiChengyuLevels: MutableList<String> = mutableListOf()
     private val wubiPhraseLevels: MutableList<String> = mutableListOf()
+    @Volatile
     private var chengyuDict: HashMap<String, JSONObject>? = null
     private val WUBI_SINGLE_LEVELS = 19
     private val XIEHOUYU_LEVELS = 50
@@ -341,7 +350,12 @@ class MainActivity : AppCompatActivity() {
         setupImeInsetsListener()
         initSounds()
         // 后台预加载内置词典，避免练习中首次查询卡顿
+        // 之前只预加载了 hanzi/enZh，wubi / wubi_detail(约1MB) / chengyu(约3.5MB)
+        // 仍是在第一次按键或第一次显示成语提示时于主线程同步解析，造成明显掉帧。
         CoroutineScope(Dispatchers.IO).launch {
+            if (wubiTable == null) wubiTable = loadWubiTable()
+            if (wubiDetailTable == null) wubiDetailTable = loadWubiDetailTable()
+            if (chengyuDict == null) chengyuDict = loadChengyuDict()
             if (hanziDict == null) hanziDict = loadHanziDict()
             if (enZhDict == null) enZhDict = loadEnZhDict()
         }
@@ -360,6 +374,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             appData = defaultData()
         }
+        contentIndex.clear()
         applyPresetMigration()
         val contents = appData.optJSONArray("contents")
         if (contents != null && contents.length() > 0) {
@@ -375,6 +390,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveData() {
+        // 内容发生任何变更后都会走到这里：统一清空 getContent 索引
+        contentIndex.clear()
         val prefs = getSharedPreferences("typing_app_data", Context.MODE_PRIVATE)
         prefs.edit()
             .putString("data", appData.toString())
@@ -1156,6 +1173,7 @@ class MainActivity : AppCompatActivity() {
     // 五笔数据（拼音 / 五笔编码 / 拆解过程），见 assets/wubi_detail.json
     data class WubiDetailEntry(val pinyin: String, val wubi: String, val detail: String)
 
+    @Volatile
     private var wubiDetailTable: HashMap<String, WubiDetailEntry>? = null
 
     private fun loadWubiDetailTable(): HashMap<String, WubiDetailEntry> {
@@ -1923,10 +1941,16 @@ class MainActivity : AppCompatActivity() {
         return t
     }
 
+    private var lastCharCountShown = -1
+
     private fun updateCharCount(text: String) {
         if (!::charCount.isInitialized) return
         ensureContentIndex(text)
-        charCount.text = getString(R.string.char_count_format, idxChars.size)
+        val n = idxChars.size
+        // 每次按键字数都不变：跳过 getString + setText（避免无谓布局/分配）
+        if (lastCharCountShown == n) return
+        lastCharCountShown = n
+        charCount.text = getString(R.string.char_count_format, n)
     }
 
     private fun updateTextDisplay(keepScroll: Boolean = false) {
@@ -2306,7 +2330,8 @@ class MainActivity : AppCompatActivity() {
 
     // 仅在文本确实变化时写入，避免无谓的 measure/layout/draw。
     private fun setTextIfChanged(tv: TextView, value: String) {
-        if (tv.text.toString() != value) tv.text = value
+        // 直接用 contentEquals 比较，省掉每次 tv.text.toString() 的临时字符串分配
+        if (!tv.text.contentEquals(value)) tv.text = value
     }
 
     // ===== Timer =====
@@ -2314,36 +2339,40 @@ class MainActivity : AppCompatActivity() {
     private fun startTimer() {
         if (timerRunnable != null) return
         timerRunnable = object : Runnable {
+            // 上一次已刷新的整秒数：200ms 一拍但界面只按秒变化，
+            // 秒数没变时不再无条件 setText（否则每秒 5 次布局请求 + 字符串分配）。
+            private var lastElapsed = -1
             override fun run() {
                 if (!isRunning) return
-                elapsed = ((System.currentTimeMillis() - startTime) / 1000).toInt()
+                val nowElapsed = ((System.currentTimeMillis() - startTime) / 1000).toInt()
+                if (nowElapsed != lastElapsed) {
+                    lastElapsed = nowElapsed
+                    elapsed = nowElapsed
 
-                if (practiceMode == "timed") {
-                    if (elapsed >= 60) {
-                        stopTimer()
-                        finishTimedPractice()
-                        return
-                    }
-                    val remain = 60 - elapsed
-                    val min = remain / 60
-                    val sec = remain % 60
-                    statTime.text = String.format("%02d:%02d", min, sec)
-                    if (remain <= 10) {
-                        statTime.setTextColor(colorStatTimeWarn)
+                    if (practiceMode == "timed") {
+                        if (elapsed >= 60) {
+                            stopTimer()
+                            finishTimedPractice()
+                            return
+                        }
+                        val remain = 60 - elapsed
+                        val min = remain / 60
+                        val sec = remain % 60
+                        setTextIfChanged(statTime, String.format("%02d:%02d", min, sec))
+                        val warnColor = if (remain <= 10) colorStatTimeWarn else colorStatTimeNormal
+                        if (statTime.currentTextColor != warnColor) statTime.setTextColor(warnColor)
                     } else {
-                        statTime.setTextColor(colorStatTimeNormal)
+                        val min = elapsed / 60
+                        val sec = elapsed % 60
+                        setTextIfChanged(statTime, String.format("%02d:%02d", min, sec))
                     }
-                } else {
-                    val min = elapsed / 60
-                    val sec = elapsed % 60
-                    statTime.text = String.format("%02d:%02d", min, sec)
-                }
 
-                // 走 currentContentText() 缓存，不再每 200ms 反序列化/扫描一次 JSON 内容：
-                // 定时器只为推进时间与速度显示，正文不变就没有必要重复取内容。
-                val text = currentContentText()
-                if (text != null) {
-                    updateStats(text)
+                    // 走 currentContentText() 缓存，不再每 200ms 反序列化/扫描一次 JSON 内容：
+                    // 定时器只为推进时间与速度显示，正文不变就没有必要重复取内容。
+                    val text = currentContentText()
+                    if (text != null) {
+                        updateStats(text)
+                    }
                 }
 
                 handler.postDelayed(this, 200)
@@ -2555,7 +2584,10 @@ class MainActivity : AppCompatActivity() {
         if (id.startsWith("en")) {
             return getEnglishStory(id)
         }
+        // 命中 id 索引直接返回（预置/自定义内容/五笔关卡对象都在内）
+        contentIndex[id]?.let { return it }
         // 五笔打字专项关卡内容：无需进入 contents 列表，直接按 id 生成
+        // 关卡内容来自 assets，生成后对象不可变，可放心缓存到 contentIndex
         if (id.startsWith("wubi_single_")) {
             val level = id.removePrefix("wubi_single_").toIntOrNull() ?: return null
             if (level in 1..WUBI_SINGLE_LEVELS) {
@@ -2564,6 +2596,7 @@ class MainActivity : AppCompatActivity() {
                 obj.put("id", id)
                 obj.put("title", "五笔单字·第${level}关")
                 obj.put("content", text)
+                contentIndex[id] = obj
                 return obj
             }
         }
@@ -2576,6 +2609,7 @@ class MainActivity : AppCompatActivity() {
                 obj.put("id", id)
                 obj.put("title", "歇后语·第${level}关")
                 obj.put("content", text)
+                contentIndex[id] = obj
                 return obj
             }
         }
@@ -2588,6 +2622,7 @@ class MainActivity : AppCompatActivity() {
                 obj.put("id", id)
                 obj.put("title", "成语·第${level}关")
                 obj.put("content", text)
+                contentIndex[id] = obj
                 return obj
             }
         }
@@ -2600,6 +2635,7 @@ class MainActivity : AppCompatActivity() {
                 obj.put("id", id)
                 obj.put("title", "词组·第${level}关")
                 obj.put("content", text)
+                contentIndex[id] = obj
                 return obj
             }
         }
@@ -2608,13 +2644,19 @@ class MainActivity : AppCompatActivity() {
             val arts = appData.optJSONArray("customArticles") ?: return null
             for (i in 0 until arts.length()) {
                 val c = arts.getJSONObject(i)
-                if (c.getString("id") == id) return c
+                if (c.getString("id") == id) {
+                    contentIndex[id] = c
+                    return c
+                }
             }
         }
         val contents = appData.optJSONArray("contents") ?: return null
         for (i in 0 until contents.length()) {
             val c = contents.getJSONObject(i)
-            if (c.getString("id") == id) return c
+            if (c.getString("id") == id) {
+                contentIndex[id] = c
+                return c
+            }
         }
         return null
     }
